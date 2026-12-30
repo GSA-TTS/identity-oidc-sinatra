@@ -53,6 +53,9 @@ module LoginGov::OidcSinatra
 
   HANDOFF_LIFETIME_SECONDS = 600
 
+  # The protected header of an encrypted ID token from Login.gov; zip is DEF or absent.
+  ID_TOKEN_JWE_HEADER = { 'alg' => 'RSA-OAEP', 'enc' => 'A256GCM', 'cty' => 'JWT' }.freeze
+
   class ExchangeRefused < AppError
     attr_reader :error, :initiate_login_uri
 
@@ -428,7 +431,7 @@ module LoginGov::OidcSinatra
         return redirect to('/delegated_exchange')
       end
 
-      id_token = token_response[:id_token]
+      id_token = signed_id_token(token_response[:id_token])
       jwt = JWT.decode(id_token, idp_public_key, true, algorithm: 'RS256', leeway: 10).first
 
       return sign_in_failed('Authentication', 'invalid nonce') if jwt['nonce'] != session[:nonce]
@@ -485,6 +488,8 @@ module LoginGov::OidcSinatra
       sign_in_failed('Delegation', e.message)
     rescue AppError => e
       sign_in_failed('Application', e.message)
+    rescue JWT::DecodeError => e
+      sign_in_failed('Authentication', "Could not verify the ID token: #{e.message}")
     end
 
     get '/third_party/return' do
@@ -996,6 +1001,26 @@ module LoginGov::OidcSinatra
       raise AppError.new("Could not decrypt the encrypted response: #{e.message}")
     end
 
+    # A compact JWS passes through. A compact JWE (five segments) is a nested JWT, signed and then
+    # encrypted to this client's certificate (OpenID Connect Core 1.0 section 16.14): it is
+    # decrypted and the signed ID token inside is returned for the caller to verify as usual.
+    def signed_id_token(id_token)
+      return id_token unless id_token.to_s.split('.', -1).length == 5
+
+      header = JSON.parse(Base64.urlsafe_decode64(id_token.split('.').first))
+      expected = header.slice(*ID_TOKEN_JWE_HEADER.keys) == ID_TOKEN_JWE_HEADER &&
+                 [nil, 'DEF'].include?(header['zip'])
+      unless expected
+        shown = header.slice('alg', 'enc', 'cty', 'zip').to_json
+        raise AppError.new("Unexpected encrypted ID token header: #{shown}")
+      end
+
+      JWE.decrypt(id_token, config.sp_private_key)
+    rescue JWE::DecodeError, JWE::InvalidData, JWE::BadCEK, OpenSSL::OpenSSLError, ArgumentError,
+           JSON::ParserError, Zlib::Error => e
+      raise AppError.new("Could not decrypt the encrypted ID token: #{e.message}")
+    end
+
     def encrypted_response?(response)
       type = response.headers['Content-Type'].to_s
       type.start_with?('application/jwt', 'application/jose')
@@ -1062,6 +1087,8 @@ module LoginGov::OidcSinatra
       use_pkce? ? config.client_id_pkce : config.client_id
     end
 
+    # Logout names the client with client_id and sends no id_token_hint: the ID token carries the
+    # person's claims and would travel in the URL, decrypted if it arrived encrypted.
     def logout_uri
       endpoint = openid_configuration[:end_session_endpoint]
       request_params = {

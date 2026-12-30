@@ -179,6 +179,17 @@ order:
 The sample keeps no record of the proof identifiers (`jti`) it has seen. A deployed agency API must, so that a captured
 proof cannot be replayed within the acceptance window.
 
+## Encrypted ID tokens
+
+The identity provider can return the `id_token` from the token request encrypted to this client's certificate: a nested
+JWT, whose value is a compact JWE (five segments, `alg` `RSA-OAEP`, `enc` `A256GCM`, `cty` `JWT`, and `zip` `DEF`)
+and whose plaintext is the usual signed ID token. The app decrypts it with the private key at `sp_private_key_path`
+and then verifies the signed token inside against the identity provider's keys, exactly as it verifies a plain one. A
+token it cannot decrypt, with any other header, or whose signature does not verify is shown as an error, and the
+sign-in stops. A plain signed ID token (three segments) is handled as before.
+
+Logout sends `client_id` and no `id_token_hint`, so the ID token and the claims it carries never travel in a URL.
+
 ## Encrypted userinfo responses and document images
 
 The identity provider can return data from the userinfo request as a JWE (content type `application/jwt`) instead of

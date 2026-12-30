@@ -606,6 +606,143 @@ RSpec.describe LoginGov::OidcSinatra::OpenidConnectRelyingParty do
           end
         end
 
+        context 'when the ID token is encrypted to the client certificate' do
+          let(:sp_private_key) { OpenSSL::PKey::RSA.new(File.read('config/demo_sp.key')) }
+
+          it 'decrypts it with the client private key, verifies the signed token inside and signs in' do
+            get '/auth/request'
+            signed = generate_id_token(nonce: last_request.session['nonce'], email:)
+            stub_token_response(
+              code:,
+              bearer_token: bearer_token,
+              id_token: encrypt_id_token(signed, public_key: sp_private_key.public_key),
+            )
+            stub_userinfo_response(bearer_token: bearer_token, email: email)
+
+            get '/auth/result', { code:, state: last_request.session['state'] },
+                'rack.session' => last_request.session
+
+            expect(last_response).to be_redirect
+            follow_redirect!
+            expect(last_response.body).to include(email)
+            expect(last_response.body).not_to include('Could not')
+          end
+
+          it 'decrypts a token sent without compression' do
+            get '/auth/request'
+            signed = generate_id_token(nonce: last_request.session['nonce'])
+            stub_token_response(
+              code:,
+              bearer_token: bearer_token,
+              id_token: encrypt_id_token(signed, public_key: sp_private_key.public_key, zip: ''),
+            )
+            stub_userinfo_response(bearer_token: bearer_token, email: email)
+
+            get '/auth/result', { code:, state: last_request.session['state'] },
+                'rack.session' => last_request.session
+
+            follow_redirect!
+            expect(last_response.body).to include(email)
+          end
+
+          it 'checks the nonce in the signed token inside' do
+            get '/auth/request'
+            signed = generate_id_token(nonce: 'fake-nonce')
+            stub_token_response(
+              code:,
+              bearer_token: bearer_token,
+              id_token: encrypt_id_token(signed, public_key: sp_private_key.public_key),
+            )
+
+            get '/auth/result', { code:, state: last_request.session['state'] },
+                'rack.session' => last_request.session
+
+            follow_redirect!
+            expect(last_response.body).to include('invalid nonce')
+            expect(last_response.body).not_to include(email)
+          end
+
+          it 'renders an error when the token is encrypted to some other key' do
+            get '/auth/request'
+            signed = generate_id_token(nonce: last_request.session['nonce'], email:)
+            stub_token_response(
+              code:,
+              bearer_token: bearer_token,
+              id_token: encrypt_id_token(signed, public_key: idp_private_key.public_key),
+            )
+            userinfo = stub_userinfo_response(bearer_token: bearer_token, email: email)
+
+            get '/auth/result', { code:, state: last_request.session['state'] },
+                'rack.session' => last_request.session
+
+            follow_redirect!
+            expect(last_response.body).to include('Could not decrypt the encrypted ID token')
+            expect(last_response.body).not_to include(email)
+            expect(userinfo).not_to have_been_requested
+          end
+
+          it 'renders an error when the token inside is signed by some other key' do
+            get '/auth/request'
+            forged = JWT.encode(
+              { nonce: last_request.session['nonce'], email: }, OpenSSL::PKey::RSA.new(2048), 'RS256'
+            )
+            stub_token_response(
+              code:,
+              bearer_token: bearer_token,
+              id_token: encrypt_id_token(forged, public_key: sp_private_key.public_key),
+            )
+            userinfo = stub_userinfo_response(bearer_token: bearer_token, email: email)
+
+            get '/auth/result', { code:, state: last_request.session['state'] },
+                'rack.session' => last_request.session
+
+            follow_redirect!
+            expect(last_response.body).to include('Could not verify the ID token')
+            expect(last_response.body).not_to include(email)
+            expect(userinfo).not_to have_been_requested
+          end
+
+          it 'renders an error for an encryption algorithm Login.gov does not use' do
+            get '/auth/request'
+            signed = generate_id_token(nonce: last_request.session['nonce'], email:)
+            stub_token_response(
+              code:,
+              bearer_token: bearer_token,
+              id_token: encrypt_id_token(signed, public_key: sp_private_key.public_key, alg: 'RSA1_5'),
+            )
+            stub_userinfo_response(bearer_token: bearer_token, email: email)
+
+            get '/auth/result', { code:, state: last_request.session['state'] },
+                'rack.session' => last_request.session
+
+            follow_redirect!
+            expect(last_response.body).to include('Unexpected encrypted ID token header')
+            expect(last_response.body).not_to include(email)
+          end
+
+          it 'logs out with client_id and never sends the ID token as id_token_hint' do
+            get '/auth/request'
+            signed = generate_id_token(nonce: last_request.session['nonce'])
+            stub_token_response(
+              code:,
+              bearer_token: bearer_token,
+              id_token: encrypt_id_token(signed, public_key: sp_private_key.public_key),
+            )
+            stub_userinfo_response(bearer_token: bearer_token, email: email)
+            get '/auth/result', { code:, state: last_request.session['state'] },
+                'rack.session' => last_request.session
+            follow_redirect!
+
+            post '/handle-logout', { authenticity_token: last_request.session[:csrf] },
+                 'rack.session' => last_request.session
+
+            expect(last_response.location).to start_with(end_session_endpoint)
+            expect(parameter_value(last_response.location, 'client_id')).to eq(client_id)
+            expect(CGI.parse(URI(last_response.location).query)).not_to have_key('id_token_hint')
+            expect(last_request.session.to_h.to_s).not_to include(signed)
+          end
+        end
+
         it 'has a logout link to the handle-logout endpoint' do
           get '/auth/request'
           stub_token_response(
@@ -1276,8 +1413,17 @@ RSpec.describe LoginGov::OidcSinatra::OpenidConnectRelyingParty do
   end
 end
 
-  def generate_id_token(nonce:)
-    JWT.encode({ nonce: nonce }, idp_private_key, 'RS256', kid: JWT::JWK.new(idp_private_key))
+  def generate_id_token(nonce:, **claims)
+    JWT.encode({ nonce: nonce, **claims }, idp_private_key, 'RS256', kid: JWT::JWK.new(idp_private_key))
+  end
+
+  # The shape Login.gov uses for an encrypted ID token: a nested JWT, the signed ID token as the
+  # plaintext of one compact JWE (RSA-OAEP, A256GCM, DEF) whose cty header is JWT.
+  def encrypt_id_token(signed_id_token, public_key:, alg: 'RSA-OAEP', zip: 'DEF')
+    JWE.encrypt(
+      signed_id_token, public_key,
+      alg:, enc: 'A256GCM', zip:, typ: 'JWT', cty: 'JWT', kid: JWT::JWK.new(public_key).kid
+    )
   end
 
   def stub_token_response(code:, bearer_token:, id_token: )
