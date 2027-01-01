@@ -429,7 +429,12 @@ module LoginGov::OidcSinatra
       end
 
       id_token = token_response[:id_token]
-      jwt = JWT.decode(id_token, idp_public_key, true, algorithm: 'RS256', leeway: 10).first
+      jwt = JWT.decode(
+        id_token, idp_public_key, true,
+        algorithm: 'RS256', leeway: 10,
+        iss: openid_configuration[:issuer], verify_iss: true,
+        aud: client_id, verify_aud: true
+      ).first
 
       return sign_in_failed('Authentication', 'invalid nonce') if jwt['nonce'] != session[:nonce]
 

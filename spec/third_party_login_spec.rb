@@ -34,6 +34,7 @@ RSpec.describe LoginGov::OidcSinatra::OpenidConnectRelyingParty do
         userinfo_endpoint:,
         end_session_endpoint: "#{host}/openid/logout",
         jwks_uri: jwks_endpoint,
+        issuer: "#{host}/",
       }.to_json)
     stub_request(:get, jwks_endpoint).
       to_return(body: { keys: [{ alg: 'RS256', use: 'sig' }.merge(
@@ -163,7 +164,8 @@ RSpec.describe LoginGov::OidcSinatra::OpenidConnectRelyingParty do
     end
 
     def id_token_for(nonce)
-      JWT.encode({ nonce: }, idp_private_key, 'RS256', kid: JWT::JWK.new(idp_private_key))
+      JWT.encode({ nonce:, iss: "#{host}/", aud: client_id }, idp_private_key, 'RS256',
+                 kid: JWT::JWK.new(idp_private_key))
     end
 
     def complete_sign_in

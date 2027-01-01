@@ -12,6 +12,7 @@ RSpec.describe LoginGov::OidcSinatra::OpenidConnectRelyingParty do
   let(:end_session_endpoint) { "#{host}/openid/logout" }
   let(:jwks_endpoint) { "#{host}/api/openid_connect/certs" }
   let(:client_id) { 'urn:gov:gsa:openidconnect:sp:sinatra' }
+  let(:client_id_pkce) { 'urn:gov:gsa:openidconnect:sp:sinatra_pkce' }
   let(:idp_private_key) { OpenSSL::PKey::RSA.new(read_fixture_file('idp.key')) }
   let(:nonce) { 'abc' }
 
@@ -26,6 +27,7 @@ RSpec.describe LoginGov::OidcSinatra::OpenidConnectRelyingParty do
         userinfo_endpoint: userinfo_endpoint,
         end_session_endpoint: end_session_endpoint,
         jwks_uri: jwks_endpoint,
+        issuer: "#{host}/",
       }.to_json)
 
     stub_request(:get, jwks_endpoint).
@@ -655,6 +657,38 @@ RSpec.describe LoginGov::OidcSinatra::OpenidConnectRelyingParty do
         end
       end
 
+      context 'with an ID token for another client' do
+        it 'refuses the ID token and does not request userinfo' do
+          get '/auth/request'
+          stub_token_response(
+            code:,
+            bearer_token: bearer_token,
+            id_token: generate_id_token(nonce: last_request.session['nonce'], aud: 'urn:gov:gsa:openidconnect:sp:other'),
+          )
+
+          expect {
+            get '/auth/result', { code:, state: last_request.session['state'] }, 'rack.session' => last_request.session
+          }.to raise_error(JWT::InvalidAudError)
+          expect(a_request(:get, userinfo_endpoint)).not_to have_been_made
+        end
+      end
+
+      context 'with an ID token from another issuer' do
+        it 'refuses the ID token and does not request userinfo' do
+          get '/auth/request'
+          stub_token_response(
+            code:,
+            bearer_token: bearer_token,
+            id_token: generate_id_token(nonce: last_request.session['nonce'], iss: 'https://idp.example.com/'),
+          )
+
+          expect {
+            get '/auth/result', { code:, state: last_request.session['state'] }, 'rack.session' => last_request.session
+          }.to raise_error(JWT::InvalidIssuerError)
+          expect(a_request(:get, userinfo_endpoint)).not_to have_been_made
+        end
+      end
+
       context 'with PKCE enabled' do
         before do
           ENV['PKCE'] = 'true'
@@ -672,7 +706,7 @@ RSpec.describe LoginGov::OidcSinatra::OpenidConnectRelyingParty do
                   code:,
                   code_verifier: last_request.session['code_verifier'],
                 }).
-                to_return(body: { access_token: bearer_token, id_token: generate_id_token(nonce: last_request.session['nonce'])}.to_json)
+                to_return(body: { access_token: bearer_token, id_token: generate_id_token(nonce: last_request.session['nonce'], aud: client_id_pkce)}.to_json)
 
               stub_userinfo_response(bearer_token:, email:)
 
@@ -1012,7 +1046,7 @@ RSpec.describe LoginGov::OidcSinatra::OpenidConnectRelyingParty do
         to_return(body: {
           access_token: 'bound-sign-in-token',
           token_type: 'DPoP',
-          id_token: generate_id_token(nonce: last_request.session['nonce']),
+          id_token: generate_id_token(nonce: last_request.session['nonce'], aud: client_id_pkce),
         }.to_json)
       userinfo = stub_request(:get, userinfo_endpoint).
         with(headers: { 'Authorization' => 'DPoP bound-sign-in-token', 'DPoP' => proof_format }) { |request| ath_of(request, 'bound-sign-in-token') }.
@@ -1276,8 +1310,8 @@ RSpec.describe LoginGov::OidcSinatra::OpenidConnectRelyingParty do
   end
 end
 
-  def generate_id_token(nonce:)
-    JWT.encode({ nonce: nonce }, idp_private_key, 'RS256', kid: JWT::JWK.new(idp_private_key))
+  def generate_id_token(nonce:, iss: "#{host}/", aud: client_id)
+    JWT.encode({ nonce:, iss:, aud: }, idp_private_key, 'RS256', kid: JWT::JWK.new(idp_private_key))
   end
 
   def stub_token_response(code:, bearer_token:, id_token: )
