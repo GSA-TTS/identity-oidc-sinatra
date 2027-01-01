@@ -944,7 +944,8 @@ module LoginGov::OidcSinatra
         sub: client_id,
         aud: aud,
         jti: random_value,
-        exp: Time.now.to_i + 1000,
+        # Login.gov refuses an assertion that expires more than 5 minutes after it is made
+        exp: Time.now.to_i + 300,
       }
 
       JWT.encode(jwt_payload, config.sp_private_key, 'RS256')

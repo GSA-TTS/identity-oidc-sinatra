@@ -484,6 +484,31 @@ RSpec.describe LoginGov::OidcSinatra::OpenidConnectRelyingParty do
           expect(last_response.body).to include(email)
         end
 
+        it 'authenticates to the token endpoint with a client assertion that expires within 5 minutes' do
+          get '/auth/request'
+          stub_token_response(
+            code:,
+            bearer_token: bearer_token,
+            id_token: generate_id_token(nonce: last_request.session['nonce']),
+          )
+          stub_userinfo_response(bearer_token: bearer_token, email: email)
+
+          get '/auth/result', { code:, state: last_request.session['state'] }, 'rack.session' => last_request.session
+
+          expect(a_request(:post, token_endpoint).with { |request|
+            assertion = CGI.parse(request.body)['client_assertion'].first
+            payload, header = JWT.decode(
+              assertion,
+              OpenSSL::PKey::RSA.new(File.read('config/demo_sp.key')).public_key,
+              true,
+              algorithm: 'RS256',
+            )
+            header['alg'] == 'RS256' && payload['iss'] == client_id && payload['sub'] == client_id &&
+              payload['aud'] == token_endpoint && payload['jti'].present? &&
+              payload['exp'] <= Time.now.to_i + 300
+          }).to have_been_made.once
+        end
+
         context 'with dangerous input' do
           let(:email) { '<script>alert("hi")</script> mallory@bar.com' }
 
